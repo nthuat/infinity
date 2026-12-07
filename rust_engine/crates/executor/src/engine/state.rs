@@ -543,6 +543,12 @@ pub(crate) fn literal_to_block_value(
         (LT::DateTime, Literal::Str(s)) => BlockValue::parse_text(s, LT::DateTime)?,
         (LT::Timestamp, Literal::Str(s)) => BlockValue::parse_text(s, LT::Timestamp)?,
         (LT::Json, Literal::Str(s)) => BlockValue::parse_text(s, LT::Json)?,
+        // A `JSON` cell written as `'1'` is stored as the number it reads as
+        // (`literal_cell_value`), and an `UPDATE` copies the stored cell into
+        // the row it rewrites. The text is the one a checkpoint writes for it
+        // (`mirror_cell_text`).
+        (LT::Json, Literal::Int(i)) => BlockValue::parse_text(&i.to_string(), LT::Json)?,
+        (LT::Json, Literal::Float(f)) => BlockValue::parse_text(&exact_float(*f), LT::Json)?,
         (LT::Embedding(_), Literal::Vector(v)) => {
             BlockValue::Embedding(v.iter().map(|x| *x as f32).collect())
         }
@@ -1037,6 +1043,108 @@ pub(crate) fn stored_text_is_display(ty: &str) -> bool {
         return !is_bit_type(ty) && !declared_elem_is_int(ty);
     }
     true
+}
+
+/// The implicit cast a written literal takes to its column's type. The WAL row
+/// and the stored cell are both made from the cast literal, for an `INSERT`
+/// and an `UPDATE` alike, so a scalar takes here the form its stored cell has:
+///
+/// - a `VARCHAR` holds a number as its text, so `1.5` is `"1.500000"`, the
+///   reference's `std::to_string`;
+/// - the text `'null'` is a NULL wherever the stored cell is one;
+/// - a number or boolean column holds text as the value it parses to (`'2.5'`
+///   is `2.5`, `'TRUE'` is `true`), as [`literal_cell_value`] stores it;
+/// - an integer column truncates a fractional value (`-6.3` -> `-6`). The
+///   reference truncates only into `TINYINT` and `SMALLINT`; into `INTEGER`
+///   and `BIGINT` it rounds (`std::nearbyint`).
+pub(crate) fn cast_literal_to_column(cell: &mut Literal, ty: Option<&String>) {
+    let Some(t) = ty else { return };
+    let keeps_text = crate::blocks::keeps_cell_text(t);
+    let cast = match &*cell {
+        Literal::Int(_) | Literal::Float(_) if keeps_text => {
+            Some(Literal::Str(cell.to_slt_string()))
+        }
+        Literal::Str(s)
+            if s.eq_ignore_ascii_case("null")
+                && matches!(literal_cell_value(cell, ty, ""), Value::Null) =>
+        {
+            Some(Literal::Null)
+        }
+        Literal::Str(_)
+            if !keeps_text
+                && (is_integer_column(t) || is_float_type(t) || is_bool_type_text(t)) =>
+        {
+            Some(value_to_literal(literal_cell_value(cell, ty, "")))
+        }
+        _ => None,
+    };
+    if let Some(cast) = cast {
+        *cell = cast;
+    }
+    if let Literal::Float(f) = *cell {
+        if is_integer_column(t) {
+            *cell = Literal::Int(f as i64);
+        }
+    }
+}
+
+fn is_integer_column(type_text: &str) -> bool {
+    let t = type_text.trim();
+    ["INT", "TINYINT", "SMALLINT", "BIGINT"].iter().any(|head| {
+        t.get(..head.len())
+            .is_some_and(|h| h.eq_ignore_ascii_case(head))
+    })
+}
+
+/// The value a column of type `ty` holds for a cast literal (see
+/// [`cast_literal_to_column`]) whose display text is `rendered`.
+///
+/// A float column widens an integer, and a column whose stored text is not its
+/// display text holds what [`encode_cell_stored`] makes of the literal.
+pub(crate) fn literal_cell_value(lit: &Literal, ty: Option<&String>, rendered: &str) -> Value {
+    match lit {
+        Literal::Null => Value::Null,
+        Literal::Int(v) => {
+            if ty.is_some_and(|t| is_float_type(t)) {
+                Value::Float(*v as f64)
+            } else {
+                Value::Int(*v)
+            }
+        }
+        Literal::Float(v) => Value::Float(*v),
+        Literal::Str(s) => {
+            if ty.is_some_and(|t| crate::blocks::keeps_cell_text(t)) {
+                if s.eq_ignore_ascii_case("null") {
+                    Value::Null
+                } else {
+                    Value::Str(s.clone())
+                }
+            } else if ty.is_some_and(|t| !stored_text_is_display(t)) {
+                parse_value(&encode_cell_stored(lit, ty))
+            } else {
+                parse_value(s)
+            }
+        }
+        Literal::Array(_) | Literal::Vector(_) => {
+            if ty.is_some_and(|t| !stored_text_is_display(t)) {
+                Value::Str(encode_cell_stored(lit, ty))
+            } else {
+                Value::Str(rendered.to_string())
+            }
+        }
+    }
+}
+
+/// The cast literal an `UPDATE … SET` writes to a column of type `ty`.
+///
+/// The reference casts every SET value to its column's type
+/// (`QueryBinder::BindUpdate` -> `CastExpression::AddCastToType`), so the value
+/// takes the cast an `INSERT` of the same literal takes, and its WAL row and
+/// its stored cell are made from that literal as an `INSERT`'s are.
+pub(crate) fn cast_set_value(value: Value, ty: Option<&String>) -> Literal {
+    let mut lit = value_to_literal(value);
+    cast_literal_to_column(&mut lit, ty);
+    lit
 }
 
 /// The reference's CSV cell parser for integer columns:

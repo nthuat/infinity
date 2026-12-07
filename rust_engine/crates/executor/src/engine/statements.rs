@@ -2946,49 +2946,8 @@ impl Engine {
         for (k, (row, ren)) in rows.iter().zip(rendered.iter()).enumerate() {
             let mut values: Vec<Value> = Vec::with_capacity(row.len().max(defaults.len()));
             for (i, lit) in row.iter().enumerate() {
-                let ty = types.get(i);
                 let ren_str = ren.get(i).map(|s| s.as_str()).unwrap_or("");
-                let keeps_text = ty.is_some_and(|t| crate::blocks::keeps_cell_text(t));
-                let val = match lit {
-                    Literal::Null => Value::Null,
-                    Literal::Int(v) => {
-                        if keeps_text {
-                            Value::Str(ren_str.to_string())
-                        } else if ty.is_some_and(|t| is_float_type(t)) {
-                            Value::Float(*v as f64)
-                        } else {
-                            Value::Int(*v)
-                        }
-                    }
-                    Literal::Float(v) => {
-                        if keeps_text {
-                            Value::Str(ren_str.to_string())
-                        } else {
-                            Value::Float(*v)
-                        }
-                    }
-                    Literal::Str(s) => {
-                        if keeps_text {
-                            if s.eq_ignore_ascii_case("null") {
-                                Value::Null
-                            } else {
-                                Value::Str(s.clone())
-                            }
-                        } else if ty.is_some_and(|t| !stored_text_is_display(t)) {
-                            parse_value(&encode_cell_stored(lit, ty))
-                        } else {
-                            parse_value(s)
-                        }
-                    }
-                    Literal::Array(_) | Literal::Vector(_) => {
-                        if ty.is_some_and(|t| !stored_text_is_display(t)) {
-                            Value::Str(encode_cell_stored(lit, ty))
-                        } else {
-                            Value::Str(ren_str.to_string())
-                        }
-                    }
-                };
-                values.push(val);
+                values.push(literal_cell_value(lit, types.get(i), ren_str));
             }
             while values.len() < defaults.len() {
                 let i = values.len();

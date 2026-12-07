@@ -2868,6 +2868,10 @@ impl Engine {
                 };
                 let mut to_del = Vec::new();
                 let mut new_rows = Vec::new();
+                // The rewritten rows as literals, for the WAL: a SET column holds
+                // its cast literal, as an INSERT's row does, and every other
+                // column the cell it keeps.
+                let mut literals: Vec<Vec<Literal>> = Vec::new();
                 for (seq, row) in self.rows_for_predicate(table, where_pred.as_ref()).await? {
                     let matches = match &pred {
                         Some(e) => e.eval_predicate(&row),
@@ -2875,13 +2879,19 @@ impl Engine {
                     };
                     if matches {
                         let mut nr = row.clone();
+                        let mut lits: Vec<Literal> =
+                            row.iter().cloned().map(value_to_literal).collect();
                         for (idx, expr) in &asg {
                             if *idx < nr.len() {
-                                nr[*idx] = expr.eval(&row);
+                                let ty = types.get(*idx);
+                                let lit = cast_set_value(expr.eval(&row), ty);
+                                nr[*idx] = literal_cell_value(&lit, ty, &lit.to_slt_string());
+                                lits[*idx] = lit;
                             }
                         }
                         to_del.push(seq);
                         new_rows.push(nr);
+                        literals.push(lits);
                     }
                 }
                 if !to_del.is_empty() {
@@ -2901,10 +2911,6 @@ impl Engine {
                     // then `Append`). The port's `build_commands` would order
                     // them the other way round and encode the rewritten rows as
                     // text, so both commands are supplied here.
-                    let literals: Vec<Vec<Literal>> = new_rows
-                        .iter()
-                        .map(|r| r.iter().map(|v| value_to_literal(v.clone())).collect())
-                        .collect();
                     let delete_ids = to_del.clone();
                     let types = types.clone();
                     let block = typed_append_block(&literals, &types);

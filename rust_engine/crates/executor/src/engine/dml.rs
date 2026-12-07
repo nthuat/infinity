@@ -815,29 +815,6 @@ impl Engine {
             }
         }
         let mut rows = align_insert_rows(&schema, &meta.defaults, columns, &rows);
-        // An integer column truncates a fractional value, as the
-        // reference's implicit cast does (`-6.3` -> `-6`).
-        for row in rows.iter_mut() {
-            for (i, cell) in row.iter_mut().enumerate() {
-                let int_col = meta
-                    .types
-                    .get(i)
-                    .map(|t| {
-                        let t = t.trim().to_ascii_uppercase();
-                        t.starts_with("INT")
-                            || t.starts_with("TINYINT")
-                            || t.starts_with("SMALLINT")
-                            || t.starts_with("BIGINT")
-                    })
-                    .unwrap_or(false);
-                if !int_col {
-                    continue;
-                }
-                if let Literal::Float(f) = cell {
-                    *cell = Literal::Int(*f as i64);
-                }
-            }
-        }
         // enforce NOT NULL
         for row in &rows {
             for (i, nn) in meta.not_nulls.iter().enumerate() {
@@ -851,6 +828,11 @@ impl Engine {
         }
         if rows.is_empty() {
             return Ok(QueryResult::Inserted { count: 0 });
+        }
+        for row in rows.iter_mut() {
+            for (cell, ty) in row.iter_mut().zip(&meta.types) {
+                cast_literal_to_column(cell, Some(ty));
+            }
         }
         // The row ids are taken inside the commit below, not here: the range has
         // to be handed out in commit-ts order (`TxnAllocator::Process` ->

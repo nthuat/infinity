@@ -163,3 +163,158 @@ async fn a_fulltext_index_built_over_rows_tokenizes_a_number_like_cell_as_text()
     let e = open(dir.path()).await;
     check_fulltext(&e, "reopened").await;
 }
+
+/// `SELECT id, v FROM <table>` in id order, as text.
+async fn id_and_text(e: &Engine, table: &str) -> Vec<Vec<String>> {
+    let mut out = Vec::new();
+    for result in e
+        .execute(&format!("SELECT id, v FROM {table} ORDER BY id;"))
+        .await
+        .unwrap()
+    {
+        out.extend(result.rows_text());
+    }
+    out
+}
+
+/// Every copy holds the number as the text `1.500000`, and the indexed copies
+/// answer `v = '1.500000'` as the unindexed `u` does.
+async fn check_update(e: &Engine, context: &str) {
+    let want = [["0", "abc"], ["1", "1.500000"], ["2", "1.500000"]];
+    for table in ["b", "d", "u"] {
+        assert_eq!(
+            id_and_text(e, table).await,
+            want,
+            "{context}: scan of {table}"
+        );
+    }
+    let scan = ids(e, "SELECT id FROM u WHERE v = '1.500000';").await;
+    assert_eq!(
+        scan,
+        ["1", "2"],
+        "{context}: the unindexed copy, v = '1.500000'"
+    );
+    for table in ["b", "d"] {
+        let got = ids(e, &format!("SELECT id FROM {table} WHERE v = '1.500000';")).await;
+        assert_eq!(got, scan, "{context}: {table}, v = '1.500000'");
+    }
+    for table in ["b", "d", "u"] {
+        let got = ids(e, &format!("SELECT id FROM {table} WHERE v = '1.5';")).await;
+        assert!(
+            got.is_empty(),
+            "{context}: {table}, v = '1.5' found {got:?}"
+        );
+    }
+}
+
+/// `UPDATE … SET v = 1.5` on a `VARCHAR` stores what `INSERT … VALUES (1.5)`
+/// stores, the text `1.500000`: the reference casts a SET value to its column's
+/// type. Left a number, the cell read `1.500000` in a scan but `1.5` in an index
+/// build and a checkpoint, so `v = '1.500000'` lost the row after a checkpoint.
+/// `d` is indexed before the update, `b` after it, and `u` not at all.
+#[tokio::test]
+async fn an_update_stores_a_number_in_a_varchar_column_as_text() {
+    for option in ["", " WITH (cardinality = low)"] {
+        let dir = tempdir().unwrap();
+        let e = open(dir.path()).await;
+        for table in ["b", "d", "u"] {
+            e.execute(&format!("CREATE TABLE {table} (id INT, v VARCHAR);"))
+                .await
+                .unwrap();
+        }
+        e.execute(&format!("CREATE INDEX i ON d (v){option};"))
+            .await
+            .unwrap();
+        for table in ["b", "d", "u"] {
+            e.execute(&format!(
+                "INSERT INTO {table} VALUES (0, 'abc'), (1, 'abc'), (2, 1.5);"
+            ))
+            .await
+            .unwrap();
+            e.execute(&format!("UPDATE {table} SET v = 1.5 WHERE id = 1;"))
+                .await
+                .unwrap();
+        }
+        e.execute(&format!("CREATE INDEX i ON b (v){option};"))
+            .await
+            .unwrap();
+        check_update(&e, &format!("before a checkpoint{option}")).await;
+        e.flush().await.unwrap();
+        check_update(&e, &format!("after a flush{option}")).await;
+        drop(e);
+
+        let e = open(dir.path()).await;
+        check_update(&e, &format!("reopened{option}")).await;
+    }
+}
+
+/// Every column of `r`, as text, one row at a time: a scan renders a column
+/// that mixes integers and floats as floats.
+async fn all_columns(e: &Engine) -> Vec<Vec<String>> {
+    let mut out = Vec::new();
+    for id in 0..4 {
+        for result in e
+            .execute(&format!("SELECT id, v, j, d, n FROM r WHERE id = {id};"))
+            .await
+            .unwrap()
+        {
+            out.extend(result.rows_text());
+        }
+    }
+    out
+}
+
+/// An updated row is in the WAL as the value it stores, so a restart without
+/// a checkpoint gives it back.
+///
+/// The WAL row of an `UPDATE` used to be rebuilt from the stored cell, and a
+/// cell the WAL encoder has no form for - a `JSON` holding the number `'1'`, a
+/// `VARCHAR` holding `1.5` - dropped the whole append: the restart replayed
+/// the delete alone and the rows were gone. The second update rewrites rows
+/// whose `JSON` cell already holds a number.
+#[tokio::test]
+async fn an_updated_row_survives_a_restart_without_a_checkpoint() {
+    let dir = tempdir().unwrap();
+    let e = open(dir.path()).await;
+    e.execute("CREATE TABLE r (id INT, v VARCHAR, j JSON, d DOUBLE, n INT);")
+        .await
+        .unwrap();
+    e.execute(
+        "INSERT INTO r VALUES (0, 'a', '{\"k\":0}', 0.5, 0), (1, 'a', '{\"k\":1}', 0.5, 1), \
+         (2, 'a', '{\"k\":2}', 0.5, 2), (3, 'a', '{\"k\":3}', 0.5, 3);",
+    )
+    .await
+    .unwrap();
+    e.flush().await.unwrap();
+    for (id, json) in [(0, "1"), (1, "2.5"), (2, "1.50"), (3, "1")] {
+        e.execute(&format!(
+            "UPDATE r SET v = 1.5, j = '{json}', d = '2.5', n = n + 10 WHERE id = {id};"
+        ))
+        .await
+        .unwrap();
+    }
+    e.execute("UPDATE r SET n = n + 1 WHERE id >= 2;")
+        .await
+        .unwrap();
+    let want = [
+        ["0", "1.500000", "1", "2.500000", "10"],
+        ["1", "1.500000", "2.500000", "2.500000", "11"],
+        ["2", "1.500000", "1.500000", "2.500000", "13"],
+        ["3", "1.500000", "1", "2.500000", "14"],
+    ];
+    assert_eq!(all_columns(&e).await, want, "in the session");
+    drop(e);
+
+    let e = open(dir.path()).await;
+    assert_eq!(
+        all_columns(&e).await,
+        want,
+        "restarted without a checkpoint"
+    );
+    e.flush().await.unwrap();
+    assert_eq!(all_columns(&e).await, want, "after a flush");
+    drop(e);
+
+    let e = open(dir.path()).await;
+    assert_eq!(all_columns(&e).await, want, "reopened");
+}
