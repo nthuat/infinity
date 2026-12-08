@@ -460,6 +460,47 @@ async fn a_written_value_is_checked_before_its_cast() {
     .await;
 }
 
+/// Text with nothing in it, `''` or `' '`, is no number and no boolean: an
+/// `INSERT` of any size, an `INSERT … SELECT` and an `UPDATE` that rewrites a
+/// row refuse it, as the reference's cast does.
+///
+/// A number column took it and held the text, which its block cannot hold:
+/// every later checkpoint failed and the row was lost at a restart. A
+/// `BOOLEAN` read it as `false` once checkpointed.
+#[tokio::test]
+async fn empty_text_is_refused_in_a_number_or_boolean_column() {
+    let conversion = "not supported type conversion";
+    let boolean = "Boolean type should be true or false";
+    for (ty, seed, want, error) in [
+        ("INT", "5", "1=5", conversion),
+        ("DOUBLE", "2.5", "1=2.500000", conversion),
+        ("BOOLEAN", "true", "1=true", boolean),
+    ] {
+        let dir = tempdir().unwrap();
+        let e = open(dir.path()).await;
+        e.execute(&format!("CREATE TABLE z (id INT, v {ty});"))
+            .await
+            .unwrap();
+        e.execute(&format!("INSERT INTO z VALUES (1, {seed});"))
+            .await
+            .unwrap();
+        let mut statements = Vec::new();
+        for text in ["''", "' '"] {
+            statements.extend([
+                format!("INSERT INTO z VALUES (2, {text});"),
+                split_insert("z", seed, text),
+                format!("INSERT INTO z SELECT 2, {text};"),
+                format!("UPDATE z SET v = {text} WHERE id = 1;"),
+            ]);
+        }
+        let no_row = [
+            "UPDATE z SET v = '' WHERE id = 9;",
+            "UPDATE z SET v = ' ' WHERE id = 9;",
+        ];
+        check_refused(dir.path(), e, "z", &statements, &no_row, error, &[want]).await;
+    }
+}
+
 /// Each row of `c` as `id|v|b`, in id order.
 async fn rows_of_c(e: &Engine) -> Vec<String> {
     let mut out = Vec::new();

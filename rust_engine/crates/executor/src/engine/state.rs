@@ -1091,8 +1091,7 @@ fn cast_literal_to_column(cell: &mut Literal, ty: Option<&String>) -> bool {
             && matches!(literal_cell_value(cell, ty, ""), Value::Null)
         {
             Some(Literal::Null)
-        } else if !keeps_text && (is_integer_column(t) || is_float_type(t) || is_bool_type_text(t))
-        {
+        } else if !keeps_text && is_number_or_bool_column(t) {
             Some(value_to_literal(literal_cell_value(&text, ty, "")))
         } else {
             None
@@ -1122,7 +1121,8 @@ fn cast_literal_to_column(cell: &mut Literal, ty: Option<&String>) -> bool {
 /// `UPDATE … SET` value alike. `written` is the literal's text as written:
 ///
 /// - it must fit the column's type ([`validate_insert_value`]) before the
-///   cast, so a statement is accepted or refused on what it wrote;
+///   cast, so a statement is accepted or refused on what it wrote; text with
+///   nothing in it (`''`, `' '`) is no number and no boolean;
 /// - the literal then takes its column's cast ([`cast_literal_to_column`]);
 /// - a NOT NULL column (`not_null` names it) refuses the NULL the cast leaves,
 ///   as the reference checks the cast rows (`NewTxn::AppendInner`).
@@ -1136,7 +1136,13 @@ pub(crate) fn cast_written_cell(
     not_null: Option<&str>,
 ) -> Result<bool> {
     if let Some(t) = ty {
-        validate_insert_value(t, written.trim())?;
+        let text = written.trim();
+        // The reference's cast refuses it; [`validate_insert_value`] lets it
+        // through for a `COPY` cell.
+        if text.is_empty() && is_number_or_bool_column(t) {
+            return Err(not_a_value_of(t, text));
+        }
+        validate_insert_value(t, text)?;
     }
     let changed = cast_literal_to_column(cell, ty);
     if let (Some(column), Literal::Null) = (not_null, &*cell) {
@@ -1158,6 +1164,11 @@ pub(crate) fn not_null_name<'a>(
     } else {
         None
     }
+}
+
+/// A column whose cell is the value its text parses to, not the text.
+fn is_number_or_bool_column(type_text: &str) -> bool {
+    is_integer_column(type_text) || is_float_type(type_text) || is_bool_type_text(type_text)
 }
 
 fn is_integer_column(type_text: &str) -> bool {
@@ -1754,6 +1765,19 @@ pub(crate) fn validate_search_pseudo_columns(s: &SearchClause, items: &[SelectIt
     Ok(())
 }
 
+/// The error a number or `BOOLEAN` column of type `type_text` gives the text
+/// `v`, which is none of its values.
+fn not_a_value_of(type_text: &str, v: &str) -> Error {
+    if is_bool_type_text(type_text) {
+        Error::Invalid("parser: Boolean type should be true or false".into())
+    } else {
+        Error::Invalid(format!(
+            "not supported type conversion: '{v}' to {}",
+            type_text.trim().to_ascii_uppercase()
+        ))
+    }
+}
+
 /// Validates an INSERT value against its declared column type (dimension or
 /// sparse index range).
 pub(crate) fn validate_insert_value(type_text: &str, lit: &str) -> Result<()> {
@@ -1772,9 +1796,7 @@ pub(crate) fn validate_insert_value(type_text: &str, lit: &str) -> Result<()> {
             && v != "1"
             && v != "0"
         {
-            return Err(Error::Invalid(
-                "parser: Boolean type should be true or false".into(),
-            ));
+            return Err(not_a_value_of(type_text, v));
         }
     }
     if is_sparse_type(type_text) {
@@ -1792,17 +1814,11 @@ pub(crate) fn validate_insert_value(type_text: &str, lit: &str) -> Result<()> {
             || upper.starts_with("BIGINT")
             || upper.starts_with("HUGEINT");
         if integer && v.parse::<i64>().is_err() && v.parse::<f64>().is_err() {
-            return Err(Error::Invalid(format!(
-                "not supported type conversion: '{v}' to {}",
-                upper
-            )));
+            return Err(not_a_value_of(type_text, v));
         }
         let floating = upper.starts_with("DOUBLE") || upper.starts_with("FLOAT");
         if floating && v.parse::<f64>().is_err() {
-            return Err(Error::Invalid(format!(
-                "not supported type conversion: '{v}' to {}",
-                upper
-            )));
+            return Err(not_a_value_of(type_text, v));
         }
     }
     // A column that stores a vector/tensor/array cannot take a bare scalar;
