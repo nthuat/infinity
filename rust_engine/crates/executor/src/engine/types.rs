@@ -890,20 +890,6 @@ pub(crate) fn sparse_idx_width(type_text: &str) -> storage::bmp::IdxWidth {
     }
 }
 
-pub(crate) fn is_int_type_text(type_text: &str) -> bool {
-    let base = type_text
-        .trim()
-        .to_ascii_uppercase()
-        .split('(')
-        .next()
-        .unwrap_or("")
-        .to_string();
-    matches!(
-        base.as_str(),
-        "INT" | "INTEGER" | "TINYINT" | "SMALLINT" | "BIGINT" | "HUGEINT"
-    )
-}
-
 pub(crate) fn is_bool_type_text(type_text: &str) -> bool {
     matches!(
         type_text.trim().to_ascii_uppercase().as_str(),

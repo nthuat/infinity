@@ -254,7 +254,7 @@ async fn all_columns(e: &Engine) -> Vec<Vec<String>> {
     let mut out = Vec::new();
     for id in 0..4 {
         for result in e
-            .execute(&format!("SELECT id, v, j, d, n FROM r WHERE id = {id};"))
+            .execute(&format!("SELECT id, v, j, d, n, e FROM r WHERE id = {id};"))
             .await
             .unwrap()
         {
@@ -269,19 +269,21 @@ async fn all_columns(e: &Engine) -> Vec<Vec<String>> {
 ///
 /// The WAL row of an `UPDATE` used to be rebuilt from the stored cell, and a
 /// cell the WAL encoder has no form for - a `JSON` holding the number `'1'`, a
-/// `VARCHAR` holding `1.5` - dropped the whole append: the restart replayed
-/// the delete alone and the rows were gone. The second update rewrites rows
-/// whose `JSON` cell already holds a number.
+/// `VARCHAR` holding `1.5`, an `EMBEDDING` the `UPDATE` leaves as it is -
+/// dropped the whole append: the restart replayed the delete alone and the
+/// rows were gone. The second update rewrites rows whose `JSON` cell already
+/// holds a number.
 #[tokio::test]
 async fn an_updated_row_survives_a_restart_without_a_checkpoint() {
     let dir = tempdir().unwrap();
     let e = open(dir.path()).await;
-    e.execute("CREATE TABLE r (id INT, v VARCHAR, j JSON, d DOUBLE, n INT);")
+    e.execute("CREATE TABLE r (id INT, v VARCHAR, j JSON, d DOUBLE, n INT, e EMBEDDING(FLOAT,2));")
         .await
         .unwrap();
     e.execute(
-        "INSERT INTO r VALUES (0, 'a', '{\"k\":0}', 0.5, 0), (1, 'a', '{\"k\":1}', 0.5, 1), \
-         (2, 'a', '{\"k\":2}', 0.5, 2), (3, 'a', '{\"k\":3}', 0.5, 3);",
+        "INSERT INTO r VALUES (0, 'a', '{\"k\":0}', 0.5, 0, [0.5,1.25]), \
+         (1, 'a', '{\"k\":1}', 0.5, 1, [0.5,1.25]), (2, 'a', '{\"k\":2}', 0.5, 2, [0.5,1.25]), \
+         (3, 'a', '{\"k\":3}', 0.5, 3, [0.5,1.25]);",
     )
     .await
     .unwrap();
@@ -296,21 +298,26 @@ async fn an_updated_row_survives_a_restart_without_a_checkpoint() {
     e.execute("UPDATE r SET n = n + 1 WHERE id >= 2;")
         .await
         .unwrap();
-    let want = [
-        ["0", "1.500000", "1", "2.500000", "10"],
-        ["1", "1.500000", "2.500000", "2.500000", "11"],
-        ["2", "1.500000", "1.500000", "2.500000", "13"],
-        ["3", "1.500000", "1", "2.500000", "14"],
-    ];
-    assert_eq!(all_columns(&e).await, want, "in the session");
+    let session = all_columns(&e).await;
     drop(e);
 
     let e = open(dir.path()).await;
+    let restarted = all_columns(&e).await;
+    let ids = |rows: &[Vec<String>]| rows.iter().map(|row| row[0].clone()).collect::<Vec<_>>();
     assert_eq!(
-        all_columns(&e).await,
-        want,
-        "restarted without a checkpoint"
+        ids(&restarted),
+        ["0", "1", "2", "3"],
+        "rows after a restart"
     );
+    assert_eq!(restarted, session, "values after a restart");
+    // The values are the cast ones (`1.5` into `VARCHAR` is `"1.500000"`).
+    let want = [
+        ["0", "1.500000", "1", "2.500000", "10", "[0.5,1.25]"],
+        ["1", "1.500000", "2.500000", "2.500000", "11", "[0.5,1.25]"],
+        ["2", "1.500000", "1.500000", "2.500000", "13", "[0.5,1.25]"],
+        ["3", "1.500000", "1", "2.500000", "14", "[0.5,1.25]"],
+    ];
+    assert_eq!(restarted, want, "the cast values");
     e.flush().await.unwrap();
     assert_eq!(all_columns(&e).await, want, "after a flush");
     drop(e);
@@ -346,16 +353,25 @@ fn split_insert(table: &str, cell: &str, last: &str) -> String {
     format!("INSERT INTO {table} VALUES {};", values.join(", "))
 }
 
-/// Refuses each statement with `error`, and leaves `table` holding `want`
-/// in the session, after a flush and reopened.
+/// Refuses each statement with `error`, runs each of `no_row` as an
+/// `UPDATE` of no row, and leaves `table` holding `want` in the session,
+/// after a flush and reopened.
 async fn check_refused(
     dir: &Path,
     e: Engine,
     table: &str,
     statements: &[String],
+    no_row: &[&str],
     error: &str,
     want: &[&str],
 ) {
+    for sql in no_row {
+        let got = e.execute(sql).await.unwrap();
+        assert!(
+            matches!(got.as_slice(), [QueryResult::Updated { count: 0 }]),
+            "`{sql}`: {got:?}"
+        );
+    }
     for sql in statements {
         let got = e.execute(sql).await.map(|_| ()).unwrap_err().to_string();
         assert!(
@@ -378,8 +394,9 @@ async fn check_refused(
 /// The text `'NULL'` is a NULL in a `VARCHAR` cell: the block format reads the
 /// text `null` as one. The NOT NULL check looked at the written literal only,
 /// so `SET v = 'NULL'`, `SET v = w` with `w` NULL and an `INSERT` of `'null'`
-/// each stored a NULL. A constant is checked before any row is read, as an
-/// explicit `NULL` always was, so it is refused whether or not a row matches.
+/// each stored a NULL. An `UPDATE` casts its SET values only for the rows it
+/// rewrites, as the reference does, so one that matches no row updates
+/// nothing; a written `NULL` is refused at once, as it always was.
 #[tokio::test]
 async fn a_null_cast_is_refused_in_a_not_null_column() {
     let dir = tempdir().unwrap();
@@ -394,18 +411,18 @@ async fn a_null_cast_is_refused_in_a_not_null_column() {
         "UPDATE t SET v = 'NULL' WHERE id = 1;".to_string(),
         "UPDATE t SET v = 'null' WHERE id = 1;".to_string(),
         "UPDATE t SET v = w WHERE id = 1;".to_string(),
-        "UPDATE t SET v = 'null' WHERE id = 9;".to_string(),
         "UPDATE t SET v = NULL WHERE id = 9;".to_string(),
         "INSERT INTO t VALUES (2, 'null', 'b');".to_string(),
         "INSERT INTO t VALUES (2, NULL, 'b');".to_string(),
         split_insert("t (id, v)", "'b'", "'null'"),
     ];
     let error = "null value in NOT NULL column 'v'";
-    check_refused(dir.path(), e, "t", &statements, error, &["1=a"]).await;
+    let no_row = ["UPDATE t SET v = 'null' WHERE id = 9;"];
+    check_refused(dir.path(), e, "t", &statements, &no_row, error, &["1=a"]).await;
 }
 
 /// A value is taken or refused by the text written, before its cast, by an
-/// `INSERT` of any size and an `UPDATE` alike.
+/// `INSERT` of any size, an `INSERT … SELECT` and an `UPDATE` alike.
 ///
 /// A `BOOLEAN` takes `true`, `false`, `1` and `0`; `'01'` is none of them,
 /// though it parses to 1. The cast ran before the check, so an `INSERT` that
@@ -426,15 +443,62 @@ async fn a_written_value_is_checked_before_its_cast() {
         "INSERT INTO b VALUES (3, '01');".to_string(),
         split_insert("b", "'true'", "'01'"),
         "UPDATE b SET v = '01' WHERE id = 2;".to_string(),
+        "INSERT INTO b SELECT 3, '01';".to_string(),
+        "INSERT INTO b SELECT 3, 7;".to_string(),
     ];
     let error = "Boolean type should be true or false";
+    let no_row = ["UPDATE b SET v = '01' WHERE id = 9;"];
     check_refused(
         dir.path(),
         e,
         "b",
         &statements,
+        &no_row,
         error,
         &["1=true", "2=false"],
     )
     .await;
+}
+
+/// Each row of `c` as `id|v|b`, in id order.
+async fn rows_of_c(e: &Engine) -> Vec<String> {
+    let mut out = Vec::new();
+    for result in e
+        .execute("SELECT id, v, b FROM c ORDER BY id;")
+        .await
+        .unwrap()
+    {
+        out.extend(result.rows_text().iter().map(|row| row.join("|")));
+    }
+    out
+}
+
+/// A number written to `VARCHAR` or `BOOLEAN` takes one cast, whichever
+/// statement writes it: `INSERT … VALUES`, `INSERT … SELECT` and `UPDATE`.
+///
+/// `INSERT … SELECT` had a cast of its own, which wrote `1.5` into `VARCHAR`
+/// as `"1.5"` where the others write `"1.500000"`, and `1` into `BOOLEAN` as
+/// `true` where `VALUES` left `1` until a checkpoint.
+#[tokio::test]
+async fn every_write_casts_a_number_the_same_way() {
+    let dir = tempdir().unwrap();
+    let e = open(dir.path()).await;
+    e.execute("CREATE TABLE c (id INT, v VARCHAR, b BOOLEAN);")
+        .await
+        .unwrap();
+    for sql in [
+        "INSERT INTO c VALUES (0, 1.5, 1);",
+        "INSERT INTO c SELECT 1, 1.5, 1;",
+        "INSERT INTO c VALUES (2, 'a', 'false');",
+        "UPDATE c SET v = 1.5 WHERE id = 2;",
+    ] {
+        e.execute(sql).await.unwrap();
+    }
+    let want = ["0|1.500000|true", "1|1.500000|true", "2|1.500000|false"];
+    assert_eq!(rows_of_c(&e).await, want, "in the session");
+    drop(e);
+    let e = open(dir.path()).await;
+    assert_eq!(rows_of_c(&e).await, want, "after a restart");
+    e.flush().await.unwrap();
+    assert_eq!(rows_of_c(&e).await, want, "after a flush");
 }

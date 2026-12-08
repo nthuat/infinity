@@ -553,10 +553,10 @@ impl Engine {
                         .unwrap_or(Literal::Null)
                 })
                 .collect();
+            // Each value takes the checks and the cast an `INSERT … VALUES` of
+            // it takes ([`cast_written_cell`]).
             for (src, value) in row.iter().enumerate() {
-                let target = target_indices[src];
-                let ty = meta.types.get(target).map(String::as_str).unwrap_or("");
-                out[target] = literal_from_value(value, ty);
+                out[target_indices[src]] = value_to_literal(value.clone());
             }
             literals.push(out);
         }

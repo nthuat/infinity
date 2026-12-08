@@ -552,6 +552,23 @@ pub(crate) fn literal_to_block_value(
         (LT::Embedding(_), Literal::Vector(v)) => {
             BlockValue::Embedding(v.iter().map(|x| *x as f32).collect())
         }
+        // An `UPDATE` copies a kept `EMBEDDING` cell into the row it rewrites
+        // as the list text the cell holds (`[1,2,3]`). A cell held in another
+        // form (a `BIT` embedding's packed bits) has no element per dimension
+        // and is not taken.
+        (LT::Embedding(dim), Literal::Str(text)) => {
+            let items = text
+                .trim()
+                .strip_prefix('[')?
+                .strip_suffix(']')?
+                .split(',')
+                .map(|x| x.trim().parse::<f32>().ok())
+                .collect::<Option<Vec<_>>>()?;
+            if items.len() != *dim as usize {
+                return None;
+            }
+            BlockValue::Embedding(items)
+        }
         (LT::Embedding(_), Literal::Array(items)) => BlockValue::Embedding(
             items
                 .iter()
@@ -1046,14 +1063,17 @@ pub(crate) fn stored_text_is_display(ty: &str) -> bool {
 }
 
 /// The implicit cast a written literal takes to its column's type. The WAL row
-/// and the stored cell are both made from the cast literal, for an `INSERT`
-/// and an `UPDATE` alike, so a scalar takes here the form its stored cell has:
+/// and the stored cell are both made from the cast literal, for every write
+/// (`INSERT … VALUES`, `INSERT … SELECT`, `UPDATE`), so a scalar takes here
+/// the form its stored cell has:
 ///
 /// - a `VARCHAR` holds a number as its text, so `1.5` is `"1.500000"`, the
 ///   reference's `std::to_string`;
 /// - the text `'null'` is a NULL wherever the stored cell is one;
-/// - a number or boolean column holds text as the value it parses to (`'2.5'`
-///   is `2.5`, `'TRUE'` is `true`), as [`literal_cell_value`] stores it;
+/// - a number or boolean column holds text as the value its trimmed text
+///   parses to (`' 2.5'` is `2.5`, `'TRUE'` is `true`), as
+///   [`literal_cell_value`] stores it, and a `BOOLEAN` holds the integer `1`
+///   or `0` as `true` or `false`;
 /// - an integer column truncates a fractional value (`-6.3` -> `-6`). The
 ///   reference truncates only into `TINYINT` and `SMALLINT`; into `INTEGER`
 ///   and `BIGINT` it rounds (`std::nearbyint`).
@@ -1062,34 +1082,38 @@ pub(crate) fn stored_text_is_display(ty: &str) -> bool {
 fn cast_literal_to_column(cell: &mut Literal, ty: Option<&String>) -> bool {
     let Some(t) = ty else { return false };
     let keeps_text = crate::blocks::keeps_cell_text(t);
-    let cast = match &*cell {
+    let mut changed = false;
+    // Text first: `'null'`, and the value a number or boolean column reads
+    // its text as (checked trimmed, so read trimmed: `' 7'` is 7).
+    if let Literal::Str(s) = &*cell {
+        let text = Literal::Str(s.trim().to_string());
+        let cast = if s.eq_ignore_ascii_case("null")
+            && matches!(literal_cell_value(cell, ty, ""), Value::Null)
+        {
+            Some(Literal::Null)
+        } else if !keeps_text && (is_integer_column(t) || is_float_type(t) || is_bool_type_text(t))
+        {
+            Some(value_to_literal(literal_cell_value(&text, ty, "")))
+        } else {
+            None
+        };
+        if let Some(cast) = cast {
+            *cell = cast;
+            changed = true;
+        }
+    }
+    // Then a number, written as one or read from the text.
+    let cast = match *cell {
         Literal::Int(_) | Literal::Float(_) if keeps_text => {
             Some(Literal::Str(cell.to_slt_string()))
         }
-        Literal::Str(s)
-            if s.eq_ignore_ascii_case("null")
-                && matches!(literal_cell_value(cell, ty, ""), Value::Null) =>
-        {
-            Some(Literal::Null)
-        }
-        Literal::Str(_)
-            if !keeps_text
-                && (is_integer_column(t) || is_float_type(t) || is_bool_type_text(t)) =>
-        {
-            Some(value_to_literal(literal_cell_value(cell, ty, "")))
-        }
+        Literal::Int(i) if is_bool_type_text(t) => Some(Literal::Str((i != 0).to_string())),
+        Literal::Float(f) if is_integer_column(t) => Some(Literal::Int(f as i64)),
         _ => None,
     };
-    let mut changed = false;
     if let Some(cast) = cast {
         *cell = cast;
         changed = true;
-    }
-    if let Literal::Float(f) = *cell {
-        if is_integer_column(t) {
-            *cell = Literal::Int(f as i64);
-            changed = true;
-        }
     }
     changed
 }
@@ -1984,53 +2008,6 @@ pub(crate) fn align_insert_rows(
             }
         })
         .collect()
-}
-
-/// Converts a projected value to the [`Literal`] the insert path expects for
-/// `type_text`. This is the implicit cast `INSERT … SELECT` performs: numeric
-/// text becomes a number for a numeric target, while everything stored as a
-/// string keeps its text form.
-pub(crate) fn literal_from_value(value: &Value, type_text: &str) -> Literal {
-    if is_int_type_text(type_text) {
-        return match value {
-            Value::Int(i) => Literal::Int(*i),
-            Value::Float(f) => Literal::Float(*f),
-            Value::Bool(b) => Literal::Int(i64::from(*b)),
-            Value::Str(s) => match s.trim().parse::<i64>() {
-                Ok(i) => Literal::Int(i),
-                Err(_) => Literal::Str(s.clone()),
-            },
-            Value::Null => Literal::Null,
-        };
-    }
-    if is_float_type(type_text) {
-        return match value {
-            Value::Int(i) => Literal::Int(*i),
-            Value::Float(f) => Literal::Float(*f),
-            Value::Bool(b) => Literal::Float(if *b { 1.0 } else { 0.0 }),
-            Value::Str(s) => match s.trim().parse::<f64>() {
-                Ok(f) => Literal::Float(f),
-                Err(_) => Literal::Str(s.clone()),
-            },
-            Value::Null => Literal::Null,
-        };
-    }
-    if is_bool_type_text(type_text) {
-        return match value {
-            Value::Bool(b) => Literal::Str(b.to_string()),
-            Value::Int(i) => Literal::Str((*i != 0).to_string()),
-            Value::Str(s) => Literal::Str(s.clone()),
-            Value::Float(f) => Literal::Str((*f != 0.0).to_string()),
-            Value::Null => Literal::Null,
-        };
-    }
-    match value {
-        Value::Int(i) => Literal::Str(i.to_string()),
-        Value::Float(f) => Literal::Str(f.to_string()),
-        Value::Bool(b) => Literal::Str(b.to_string()),
-        Value::Str(s) => Literal::Str(s.clone()),
-        Value::Null => Literal::Null,
-    }
 }
 
 /// The SQL text carried by a parser-produced `SUBQUERY` pseudo-function.
@@ -7904,36 +7881,16 @@ impl<'a> EngineTxn<'a> {
             .ok_or_else(|| Error::NotFound(format!("table '{table}'")))?;
         let schema = meta.columns.clone();
         let mut rows = align_insert_rows(&schema, &meta.defaults, None, &rows);
-        // Integer columns truncate a fractional literal, as the reference's
-        // implicit cast does (mirrors `Engine::insert_literals`).
+        // The checks and the cast an `INSERT` applies (`insert_literals_inner`).
         for row in rows.iter_mut() {
             for (i, cell) in row.iter_mut().enumerate() {
-                let int_col = meta
-                    .types
-                    .get(i)
-                    .map(|t| {
-                        let t = t.trim().to_ascii_uppercase();
-                        t.starts_with("INT")
-                            || t.starts_with("TINYINT")
-                            || t.starts_with("SMALLINT")
-                            || t.starts_with("BIGINT")
-                    })
-                    .unwrap_or(false);
-                if int_col {
-                    if let Literal::Float(f) = cell {
-                        *cell = Literal::Int(*f as i64);
-                    }
-                }
-            }
-        }
-        for row in &rows {
-            for (i, nn) in meta.not_nulls.iter().enumerate() {
-                if *nn && matches!(row.get(i), Some(Literal::Null) | None) {
-                    return Err(Error::Invalid(format!(
-                        "null value in NOT NULL column '{}'",
-                        schema.get(i).cloned().unwrap_or_default()
-                    )));
-                }
+                let written = cell.to_slt_string();
+                cast_written_cell(
+                    cell,
+                    &written,
+                    meta.types.get(i),
+                    not_null_name(&meta.not_nulls, &schema, i),
+                )?;
             }
         }
         let range = self.engine.reserve_rows(&table, rows.len(), false).await?;

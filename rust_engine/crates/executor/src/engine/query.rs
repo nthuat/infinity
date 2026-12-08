@@ -2854,15 +2854,22 @@ impl Engine {
                         }
                     }
                     let expr = planner::compile_expr(e, &schema)?;
-                    // A constant takes its checks and its cast once, before any
-                    // row is read: a NULL into a NOT NULL column is refused
-                    // whether or not a row matches.
+                    // A constant is cast once, here. A value the cast refuses is
+                    // refused only when a row is rewritten, as the reference
+                    // casts the SET values only `if (!row_ids.empty())`
+                    // (`PhysicalUpdate::Execute`): the row loop casts it again
+                    // and reports it. A written `NULL` into a NOT NULL column
+                    // is refused at once, whether or not a row matches.
                     let constant = match &expr {
-                        Expr::Literal(v) => Some(cast_set_value(
+                        Expr::Literal(v) => match cast_set_value(
                             v.clone(),
                             types.get(idx),
                             not_null_name(&not_nulls, &schema, idx),
-                        )?),
+                        ) {
+                            Ok(lit) => Some(lit),
+                            Err(error) if matches!(v, Value::Null) => return Err(error),
+                            Err(_) => None,
+                        },
                         _ => None,
                     };
                     asg.push((idx, expr, constant));
