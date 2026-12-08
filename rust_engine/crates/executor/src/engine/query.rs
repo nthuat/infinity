@@ -2853,14 +2853,19 @@ impl Engine {
                             )));
                         }
                     }
-                    if not_nulls.get(idx).copied().unwrap_or(false)
-                        && matches!(e, parser::ExprAst::Literal(parser::Literal::Null))
-                    {
-                        return Err(Error::Invalid(format!(
-                            "null value in NOT NULL column '{c}'"
-                        )));
-                    }
-                    asg.push((idx, planner::compile_expr(e, &schema)?));
+                    let expr = planner::compile_expr(e, &schema)?;
+                    // A constant takes its checks and its cast once, before any
+                    // row is read: a NULL into a NOT NULL column is refused
+                    // whether or not a row matches.
+                    let constant = match &expr {
+                        Expr::Literal(v) => Some(cast_set_value(
+                            v.clone(),
+                            types.get(idx),
+                            not_null_name(&not_nulls, &schema, idx),
+                        )?),
+                        _ => None,
+                    };
+                    asg.push((idx, expr, constant));
                 }
                 let pred = match &where_pred {
                     Some(p) => Some(planner::predicate_expr(p, &schema)?),
@@ -2881,10 +2886,17 @@ impl Engine {
                         let mut nr = row.clone();
                         let mut lits: Vec<Literal> =
                             row.iter().cloned().map(value_to_literal).collect();
-                        for (idx, expr) in &asg {
+                        for (idx, expr, constant) in &asg {
                             if *idx < nr.len() {
                                 let ty = types.get(*idx);
-                                let lit = cast_set_value(expr.eval(&row), ty);
+                                let lit = match constant {
+                                    Some(lit) => lit.clone(),
+                                    None => cast_set_value(
+                                        expr.eval(&row),
+                                        ty,
+                                        not_null_name(&not_nulls, &schema, *idx),
+                                    )?,
+                                };
                                 nr[*idx] = literal_cell_value(&lit, ty, &lit.to_slt_string());
                                 lits[*idx] = lit;
                             }

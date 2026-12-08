@@ -745,23 +745,20 @@ impl Engine {
                 }
             }
         }
-        let aligned = align_insert_rows(&meta.columns, &meta.defaults, columns, rows);
-        for (at, row) in aligned.iter().enumerate() {
-            for (i, nn) in meta.not_nulls.iter().enumerate() {
-                if *nn && matches!(row.get(i), Some(Literal::Null) | None) {
-                    return Err(Error::Invalid(format!(
-                        "null value in NOT NULL column '{}'",
-                        meta.columns.get(i).cloned().unwrap_or_default()
-                    )));
-                }
-            }
-            for (i, cell) in row.iter().enumerate() {
-                if let Some(t) = meta.types.get(i) {
-                    validate_insert_value(t, cell.to_slt_string().trim()).map_err(|e| match e {
-                        Error::Invalid(m) => Error::Invalid(format!("row {}: {m}", at + 1)),
-                        other => other,
-                    })?;
-                }
+        let mut aligned = align_insert_rows(&meta.columns, &meta.defaults, columns, rows);
+        for (at, row) in aligned.iter_mut().enumerate() {
+            for (i, cell) in row.iter_mut().enumerate() {
+                let written = cell.to_slt_string();
+                cast_written_cell(
+                    cell,
+                    &written,
+                    meta.types.get(i),
+                    not_null_name(&meta.not_nulls, &meta.columns, i),
+                )
+                .map_err(|e| match e {
+                    Error::Invalid(m) => Error::Invalid(format!("row {}: {m}", at + 1)),
+                    other => other,
+                })?;
             }
         }
         Ok(())
@@ -815,24 +812,8 @@ impl Engine {
             }
         }
         let mut rows = align_insert_rows(&schema, &meta.defaults, columns, &rows);
-        // enforce NOT NULL
-        for row in &rows {
-            for (i, nn) in meta.not_nulls.iter().enumerate() {
-                if *nn && matches!(row.get(i), Some(Literal::Null) | None) {
-                    return Err(Error::Invalid(format!(
-                        "null value in NOT NULL column '{}'",
-                        schema.get(i).cloned().unwrap_or_default()
-                    )));
-                }
-            }
-        }
         if rows.is_empty() {
             return Ok(QueryResult::Inserted { count: 0 });
-        }
-        for row in rows.iter_mut() {
-            for (cell, ty) in row.iter_mut().zip(&meta.types) {
-                cast_literal_to_column(cell, Some(ty));
-            }
         }
         // The row ids are taken inside the commit below, not here: the range has
         // to be handed out in commit-ts order (`TxnAllocator::Process` ->
@@ -842,17 +823,21 @@ impl Engine {
         // to be rendered three times - for the check below, for the append/WAL
         // text and again for the index hooks - and on a table with a 2048-dim
         // vector that is three passes over 4096 floats per row (the profile put
-        // 40% of an insert in the first of them alone).
-        let cells: Vec<Vec<String>> = rows
+        // 40% of an insert in the first of them alone). The checks read the
+        // text as written; a cell the cast changes is rendered again.
+        let mut cells: Vec<Vec<String>> = rows
             .iter()
             .map(|row| row.iter().map(|cell| cell.to_slt_string()).collect())
             .collect();
-        // tensor-like values must match the declared dimension, and
-        // sparse values must be in range
-        for row in &cells {
-            for (i, cell) in row.iter().enumerate() {
-                if let Some(t) = types.get(i) {
-                    validate_insert_value(t, cell.trim())?;
+        for (row, texts) in rows.iter_mut().zip(cells.iter_mut()) {
+            for (i, (cell, text)) in row.iter_mut().zip(texts.iter_mut()).enumerate() {
+                if cast_written_cell(
+                    cell,
+                    text,
+                    types.get(i),
+                    not_null_name(&meta.not_nulls, &meta.columns, i),
+                )? {
+                    *text = cell.to_slt_string();
                 }
             }
         }

@@ -318,3 +318,123 @@ async fn an_updated_row_survives_a_restart_without_a_checkpoint() {
     let e = open(dir.path()).await;
     assert_eq!(all_columns(&e).await, want, "reopened");
 }
+
+/// Each row of `table` as `id=v`, in id order.
+async fn id_and_value(e: &Engine, table: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for result in e
+        .execute(&format!("SELECT id, v FROM {table} ORDER BY id;"))
+        .await
+        .unwrap()
+    {
+        out.extend(result.rows_text().iter().map(|row| row.join("=")));
+    }
+    out
+}
+
+/// An `INSERT` of `rows` rows into `table (id, v)`, the last one holding
+/// `last`: one row more than a commit takes, so the request is split into
+/// batches and checked whole before the first one commits.
+fn split_insert(table: &str, cell: &str, last: &str) -> String {
+    let rows = Engine::MAX_APPEND_ROWS + 1;
+    let values: Vec<String> = (0..rows)
+        .map(|i| {
+            let v = if i + 1 == rows { last } else { cell };
+            format!("({}, {v})", 100 + i)
+        })
+        .collect();
+    format!("INSERT INTO {table} VALUES {};", values.join(", "))
+}
+
+/// Refuses each statement with `error`, and leaves `table` holding `want`
+/// in the session, after a flush and reopened.
+async fn check_refused(
+    dir: &Path,
+    e: Engine,
+    table: &str,
+    statements: &[String],
+    error: &str,
+    want: &[&str],
+) {
+    for sql in statements {
+        let got = e.execute(sql).await.map(|_| ()).unwrap_err().to_string();
+        assert!(
+            got.contains(error),
+            "`{}`: {got}",
+            &sql[..sql.len().min(60)]
+        );
+    }
+    assert_eq!(id_and_value(&e, table).await, want, "in the session");
+    e.flush().await.unwrap();
+    assert_eq!(id_and_value(&e, table).await, want, "after a flush");
+    drop(e);
+    let e = open(dir).await;
+    assert_eq!(id_and_value(&e, table).await, want, "reopened");
+}
+
+/// A value whose cast is a NULL is refused in a NOT NULL column, by an
+/// `INSERT` and an `UPDATE` alike, and the refused statement changes no row.
+///
+/// The text `'NULL'` is a NULL in a `VARCHAR` cell: the block format reads the
+/// text `null` as one. The NOT NULL check looked at the written literal only,
+/// so `SET v = 'NULL'`, `SET v = w` with `w` NULL and an `INSERT` of `'null'`
+/// each stored a NULL. A constant is checked before any row is read, as an
+/// explicit `NULL` always was, so it is refused whether or not a row matches.
+#[tokio::test]
+async fn a_null_cast_is_refused_in_a_not_null_column() {
+    let dir = tempdir().unwrap();
+    let e = open(dir.path()).await;
+    e.execute("CREATE TABLE t (id INT, v VARCHAR NOT NULL, w VARCHAR);")
+        .await
+        .unwrap();
+    e.execute("INSERT INTO t VALUES (1, 'a', NULL);")
+        .await
+        .unwrap();
+    let statements = [
+        "UPDATE t SET v = 'NULL' WHERE id = 1;".to_string(),
+        "UPDATE t SET v = 'null' WHERE id = 1;".to_string(),
+        "UPDATE t SET v = w WHERE id = 1;".to_string(),
+        "UPDATE t SET v = 'null' WHERE id = 9;".to_string(),
+        "UPDATE t SET v = NULL WHERE id = 9;".to_string(),
+        "INSERT INTO t VALUES (2, 'null', 'b');".to_string(),
+        "INSERT INTO t VALUES (2, NULL, 'b');".to_string(),
+        split_insert("t (id, v)", "'b'", "'null'"),
+    ];
+    let error = "null value in NOT NULL column 'v'";
+    check_refused(dir.path(), e, "t", &statements, error, &["1=a"]).await;
+}
+
+/// A value is taken or refused by the text written, before its cast, by an
+/// `INSERT` of any size and an `UPDATE` alike.
+///
+/// A `BOOLEAN` takes `true`, `false`, `1` and `0`; `'01'` is none of them,
+/// though it parses to 1. The cast ran before the check, so an `INSERT` that
+/// fit one commit took `'01'` as 1 while a larger one refused it, and an
+/// `UPDATE`, which checked nothing, stored the text `01`, read back as `false`
+/// after a checkpoint.
+#[tokio::test]
+async fn a_written_value_is_checked_before_its_cast() {
+    let dir = tempdir().unwrap();
+    let e = open(dir.path()).await;
+    e.execute("CREATE TABLE b (id INT, v BOOLEAN);")
+        .await
+        .unwrap();
+    e.execute("INSERT INTO b VALUES (1, 'true'), (2, 'false');")
+        .await
+        .unwrap();
+    let statements = [
+        "INSERT INTO b VALUES (3, '01');".to_string(),
+        split_insert("b", "'true'", "'01'"),
+        "UPDATE b SET v = '01' WHERE id = 2;".to_string(),
+    ];
+    let error = "Boolean type should be true or false";
+    check_refused(
+        dir.path(),
+        e,
+        "b",
+        &statements,
+        error,
+        &["1=true", "2=false"],
+    )
+    .await;
+}

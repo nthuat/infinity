@@ -1057,8 +1057,10 @@ pub(crate) fn stored_text_is_display(ty: &str) -> bool {
 /// - an integer column truncates a fractional value (`-6.3` -> `-6`). The
 ///   reference truncates only into `TINYINT` and `SMALLINT`; into `INTEGER`
 ///   and `BIGINT` it rounds (`std::nearbyint`).
-pub(crate) fn cast_literal_to_column(cell: &mut Literal, ty: Option<&String>) {
-    let Some(t) = ty else { return };
+///
+/// Returns whether the literal changed.
+fn cast_literal_to_column(cell: &mut Literal, ty: Option<&String>) -> bool {
+    let Some(t) = ty else { return false };
     let keeps_text = crate::blocks::keeps_cell_text(t);
     let cast = match &*cell {
         Literal::Int(_) | Literal::Float(_) if keeps_text => {
@@ -1078,13 +1080,59 @@ pub(crate) fn cast_literal_to_column(cell: &mut Literal, ty: Option<&String>) {
         }
         _ => None,
     };
+    let mut changed = false;
     if let Some(cast) = cast {
         *cell = cast;
+        changed = true;
     }
     if let Literal::Float(f) = *cell {
         if is_integer_column(t) {
             *cell = Literal::Int(f as i64);
+            changed = true;
         }
+    }
+    changed
+}
+
+/// A written cell made ready for its column, for an `INSERT` row and an
+/// `UPDATE … SET` value alike. `written` is the literal's text as written:
+///
+/// - it must fit the column's type ([`validate_insert_value`]) before the
+///   cast, so a statement is accepted or refused on what it wrote;
+/// - the literal then takes its column's cast ([`cast_literal_to_column`]);
+/// - a NOT NULL column (`not_null` names it) refuses the NULL the cast leaves,
+///   as the reference checks the cast rows (`NewTxn::AppendInner`).
+///
+/// Returns whether the cast changed the literal, so a caller that holds its
+/// text renders it again.
+pub(crate) fn cast_written_cell(
+    cell: &mut Literal,
+    written: &str,
+    ty: Option<&String>,
+    not_null: Option<&str>,
+) -> Result<bool> {
+    if let Some(t) = ty {
+        validate_insert_value(t, written.trim())?;
+    }
+    let changed = cast_literal_to_column(cell, ty);
+    if let (Some(column), Literal::Null) = (not_null, &*cell) {
+        return Err(Error::Invalid(format!(
+            "null value in NOT NULL column '{column}'"
+        )));
+    }
+    Ok(changed)
+}
+
+/// Column `i`'s name if it is declared NOT NULL, for [`cast_written_cell`].
+pub(crate) fn not_null_name<'a>(
+    not_nulls: &[bool],
+    columns: &'a [String],
+    i: usize,
+) -> Option<&'a str> {
+    if not_nulls.get(i).copied().unwrap_or(false) {
+        columns.get(i).map(String::as_str)
+    } else {
+        None
     }
 }
 
@@ -1135,16 +1183,23 @@ pub(crate) fn literal_cell_value(lit: &Literal, ty: Option<&String>, rendered: &
     }
 }
 
-/// The cast literal an `UPDATE … SET` writes to a column of type `ty`.
+/// The cast literal an `UPDATE … SET` writes to a column of type `ty`
+/// (`not_null` names a NOT NULL column).
 ///
 /// The reference casts every SET value to its column's type
 /// (`QueryBinder::BindUpdate` -> `CastExpression::AddCastToType`), so the value
-/// takes the cast an `INSERT` of the same literal takes, and its WAL row and
-/// its stored cell are made from that literal as an `INSERT`'s are.
-pub(crate) fn cast_set_value(value: Value, ty: Option<&String>) -> Literal {
+/// takes the checks and the cast an `INSERT` of the same literal takes
+/// ([`cast_written_cell`]), and its WAL row and its stored cell are made from
+/// that literal as an `INSERT`'s are.
+pub(crate) fn cast_set_value(
+    value: Value,
+    ty: Option<&String>,
+    not_null: Option<&str>,
+) -> Result<Literal> {
     let mut lit = value_to_literal(value);
-    cast_literal_to_column(&mut lit, ty);
-    lit
+    let written = lit.to_slt_string();
+    cast_written_cell(&mut lit, &written, ty, not_null)?;
+    Ok(lit)
 }
 
 /// The reference's CSV cell parser for integer columns:
